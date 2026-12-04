@@ -129,40 +129,51 @@ def cut_clips(video_path, segments, out_dir, pad=0.0):
     return paths
 
 
+PLOT_COLORS = {"frame": "#7f9bb8", "activity": "#a8957a", "fused": "#d9931f", "moment": "#d9931f",
+               "gt": "#3fa36b", "ink": "#6b7480"}
+
+
 def plot_search(s, a, f, segs, scores, query, gt=None, transparent=False):
-    """s(t), a(t), f(t) with the top moments as bars; GT in green when known.
-    transparent=True blends into light and dark app themes."""
+    """Evidence over time: frame s(t), activity a(t) and fused f(t), with the returned moments shaded
+    (rank above each; #1 strongest) and the ground truth outlined in green when known.
+    transparent=True blends into the app's light and dark themes (no title: the query is on screen)."""
     from matplotlib.figure import Figure          # no pyplot: no global state, works in any backend
+    c = PLOT_COLORS
     s, a = cv.align(s, a)
     t = np.arange(len(f)) + 0.5
-    fig = Figure(figsize=(10, 3.2))
+    fig = Figure(figsize=(10, 3.0))
     ax = fig.subplots()
-    fused_col, label_col = ("#8b5cf6", "#ef4444") if transparent else ("black", "darkred")  # readable on dark & light
+    for i, (x0, x1) in enumerate(segs):
+        ax.axvspan(x0, x1, color=c["moment"], alpha=0.24 if i == 0 else 0.08, lw=0,
+                   label="returned moments" if i == 0 else None)
+        ax.text((x0 + x1) / 2, 3.45 - 0.45 * (i % 2 if i else 0), f"{i + 1}", ha="center", va="center",
+                fontsize=9 if i == 0 else 8, fontweight="bold" if i == 0 else "normal", color=c["moment"])
     if gt is not None:
-        ax.axvspan(gt[0], gt[1], color="#22c55e" if transparent else "green", alpha=0.28 if transparent else 0.2,
-                   label="ground truth")
-    for i, (x0, x1) in enumerate(segs):                       # top moments as stacked bars, #1 on top
-        y = 3.6 - 0.35 * i
-        ax.plot([x0, x1], [y, y], color="red" if i == 0 else "salmon", lw=5 if i == 0 else 3,
-                solid_capstyle="butt", label="top moment" if i == 0 else None)
-        ax.text(x1 + 0.2, y, f"#{i + 1}", va="center", fontsize=7, color=label_col)
-    ax.plot(t, cv.zscore(s), color="tab:blue", alpha=0.7, label="frame s(t), SigLIP")
-    ax.plot(t, cv.zscore(a), color="tab:orange", alpha=0.7, label="activity a(t), X-CLIP")
-    ax.plot(t, cv.zscore(f), color=fused_col, lw=2.2, label="fused f(t)")
-    ax.set_ylim(-3, 4); ax.set_xlabel("seconds"); ax.set_ylabel("z-score")
-    ax.set_title(f"\u201c{query}\u201d", fontsize=10)
-    leg = ax.legend(fontsize=7, loc="lower right", ncol=5, frameon=not transparent)
+        ax.axvspan(gt[0], gt[1], facecolor="none", edgecolor=c["gt"], lw=1.6, label="ground truth")
+    ax.plot(t, cv.zscore(s), color=c["frame"], lw=1.2, label="frame (SigLIP)")
+    ax.plot(t, cv.zscore(a), color=c["activity"], lw=1.2, label="activity (X-CLIP)")
+    ax.plot(t, cv.zscore(f), color=c["fused"], lw=2.4, label="fused")
+    ax.axhline(0, color=c["ink"], lw=0.6, alpha=0.4)
+    ax.set_ylim(-3, 4); ax.set_xlim(0, max(len(f), 1))
+    ax.set_xlabel("time (s)"); ax.set_ylabel("evidence (z-score)")
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    for side in ("left", "bottom"):
+        ax.spines[side].set_color(c["ink"]); ax.spines[side].set_alpha(0.5)
+    ax.tick_params(colors=c["ink"], labelsize=8)
+    ax.xaxis.label.set_color(c["ink"]); ax.yaxis.label.set_color(c["ink"])
+    ax.xaxis.label.set_fontsize(9); ax.yaxis.label.set_fontsize(9)
+    leg = ax.legend(fontsize=8, loc="lower left", bbox_to_anchor=(0, 1.0), ncol=5, frameon=False,
+                    handlelength=1.6, borderaxespad=0.2)
+    for txt in leg.get_texts():
+        txt.set_color(c["ink"])
     if transparent:
-        grey = "#8b949e"
         fig.patch.set_alpha(0); ax.set_facecolor("none")
-        for sp in ax.spines.values():
-            sp.set_color(grey)
-        ax.tick_params(colors=grey); ax.xaxis.label.set_color(grey); ax.yaxis.label.set_color(grey)
-        ax.title.set_color(grey); ax.grid(alpha=0.15)
-        for txt in leg.get_texts():
-            txt.set_color(grey)
+    else:
+        fig.suptitle(f"\u201c{query}\u201d", fontsize=10, color="#1d232b", x=0.01, ha="left")
     fig.tight_layout()
     return fig
+
 
 
 # --------------------------------------------------------------------------- models
@@ -314,16 +325,63 @@ def find_extra_videos(root, exclude_dir=None, limit=8, max_minutes=10):
 
 # --------------------------------------------------------------------------- app
 CSS = """
-.gradio-container {max-width: 1180px !important; margin: auto !important;}
-#vi-header h1 {margin-bottom: 0.1em;}
-#vi-header p {opacity: 0.75; margin-top: 0;}
-.vi-card {border: 1px solid var(--border-color-primary); border-radius: 10px; padding: 9px 14px;
-          margin-bottom: 7px; display: flex; justify-content: space-between; align-items: center;
-          background: var(--block-background-fill);}
-.vi-card.top {border-left: 5px solid var(--color-accent);}
-.vi-card .meta {opacity: 0.7; font-size: 0.9em;}
-.vi-empty {opacity: 0.6; padding: 12px 2px;}
+.gradio-container {max-width: 1200px !important; margin: 0 auto !important; font-variant-numeric: tabular-nums;}
+footer {display: none !important;}
+#vi-header {padding: 28px 2px 20px; border-bottom: 1px solid var(--border-color-primary); margin-bottom: 4px;}
+#vi-header h1 {font-size: 1.8rem; font-weight: 600; letter-spacing: -0.015em; margin: 0; line-height: 1.2;}
+#vi-header p {margin: 8px 0 0; color: var(--body-text-color-subdued); max-width: 68ch; line-height: 1.5;}
+.vi-h {display: flex; align-items: baseline; gap: 8px; margin: 22px 0 2px; font-size: 1rem; font-weight: 600;}
+.vi-h .n {color: var(--color-accent); font-weight: 600;}
+.vi-h .sub {color: var(--body-text-color-subdued); font-weight: 400; font-size: 0.88rem;}
+.vi-status {color: var(--body-text-color-subdued); font-size: 0.92rem; min-height: 1.5em; padding: 2px 2px;}
+.vi-status b {color: var(--body-text-color); font-weight: 600;}
+.vi-busy::before {content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+                  background: var(--color-accent); margin-right: 8px; vertical-align: 1px;
+                  animation: vi-pulse 1s ease-in-out infinite;}
+@keyframes vi-pulse {50% {opacity: 0.25;}}
+@media (prefers-reduced-motion: reduce) {.vi-busy::before {animation: none;}}
+table.vi-results {width: 100%; border-collapse: collapse; font-size: 0.93rem;}
+table.vi-results th {text-align: left; font-weight: 500; font-size: 0.8rem; color: var(--body-text-color-subdued);
+                     padding: 6px 12px; border-bottom: 1px solid var(--border-color-primary);}
+table.vi-results td {padding: 10px 12px; border-bottom: 1px solid var(--border-color-primary); white-space: nowrap;}
+table.vi-results tr.top td {font-weight: 600;}
+table.vi-results tr.top td:first-child {box-shadow: inset 3px 0 0 var(--color-accent);}
+table.vi-results td.num {color: var(--body-text-color-subdued);}
+.vi-bar {display: inline-block; width: 64px; height: 6px; border-radius: 3px; margin-right: 10px;
+         vertical-align: middle; overflow: hidden; background: var(--border-color-primary);}
+.vi-bar > span {display: block; height: 100%; background: var(--color-accent);}
+.vi-note, .vi-empty {color: var(--body-text-color-subdued); font-size: 0.86rem; padding: 10px 2px; line-height: 1.5;}
+.vi-caption {color: var(--body-text-color-subdued); font-size: 0.82rem; padding: 0 2px;}
+#vi-pick {background: transparent !important; border: none !important; padding: 0 !important;}
+#vi-pick .wrap {gap: 6px !important;}
+#vi-pick label {min-width: 48px; justify-content: center; border-radius: 6px !important;
+                padding: 6px 14px !important; font-weight: 500;}
+#vi-pick input[type="radio"] {display: none !important;}
+#vi-pick label.selected, #vi-pick label:has(input:checked) {background: var(--color-accent) !important;
+                border-color: var(--color-accent) !important; color: #ffffff !important;}
 """
+
+HEADER = """<div id="vi-header"><h1>AI Video Investigator</h1>
+<p>Describe a moment in plain language and jump to where it happens. Each video is read by two models:
+SigLIP for what is visible in every frame, and X-CLIP for motion across short clips.</p></div>"""
+
+
+def _heading(n, title, sub=""):
+    sub = f"<span class='sub'>{sub}</span>" if sub else ""
+    return f"<div class='vi-h'><span class='n'>{n}</span><span>{title}</span>{sub}</div>"
+
+
+def fmt_time(x):
+    """Seconds as m:ss.s, e.g. 8.0 -> 0:08.0."""
+    m = int(x // 60)
+    return f"{m}:{x - 60 * m:04.1f}"
+
+
+def _status(text, busy=False):
+    return f"<div class='vi-status{' vi-busy' if busy else ''}'>{text}</div>"
+
+
+EMPTY_RESULTS = "<div class='vi-empty'>Results appear here after you search.</div>"
 
 
 def gt_key(path, query):
@@ -331,21 +389,33 @@ def gt_key(path, query):
     return (Path(str(path)).name, str(query).strip().lower())
 
 
-def result_cards(segs, scores, gt=None):
-    """HTML cards for the top moments (theme-aware colours)."""
+def result_table(segs, scores, gt=None, n_hidden=0):
+    """The returned moments as a table: time range, length, evidence score (bar), IoU when GT is known."""
     if not segs:
-        return ("<div class='vi-empty'>No moment stands out for this query: every candidate scored below "
-                "the video's average. Try describing it differently.</div>")
-    out = []
+        return ("<div class='vi-empty'>No part of the video stands out for this query: every candidate scored "
+                "below the video's average. Try describing the moment differently.</div>")
+    top = max(max(scores), 1e-6)
+    head = "<th>Rank</th><th>Time</th><th>Length</th><th>Evidence</th>" + ("<th>IoU</th>" if gt else "")
+    rows = []
     for i, ((x0, x1), sc) in enumerate(zip(segs, scores)):
+        bar = f"<span class='vi-bar'><span style='width:{100 * max(sc, 0) / top:.0f}%'></span></span>"
         iou = ""
         if gt is not None:
             v = fu.iou_array(np.array([[[x0, x1]]]), np.array([gt]))[0, 0]
-            iou = f" &middot; IoU with ground truth {v:.2f}"
-        out.append(f"<div class='vi-card{' top' if i == 0 else ''}'><span><b>#{i + 1}</b>&nbsp;&nbsp;"
-                   f"{x0:.1f} – {x1:.1f} s <span class='meta'>({x1 - x0:.1f} s)</span></span>"
-                   f"<span class='meta'>score {sc:+.2f}{iou}</span></div>")
-    return "".join(out)
+            iou = f"<td class='num'>{v:.2f}</td>"
+        rows.append(f"<tr class='{'top' if i == 0 else ''}'><td>{i + 1}</td>"
+                    f"<td>{fmt_time(x0)} – {fmt_time(x1)}</td><td class='num'>{x1 - x0:.1f} s</td>"
+                    f"<td>{bar}<span class='num'>{sc:+.2f}</span></td>{iou}</tr>")
+    note = ""
+    if n_hidden:
+        note = (f"<div class='vi-note'>{n_hidden} weaker candidate{'s' if n_hidden != 1 else ''} below the "
+                f"video's average {'were' if n_hidden != 1 else 'was'} hidden.</div>")
+    return f"<table class='vi-results'><thead><tr>{head}</tr></thead><tbody>{''.join(rows)}</tbody></table>{note}"
+
+
+def result_cards(segs, scores, gt=None):
+    """Older name for result_table (kept so existing callers keep working)."""
+    return result_table(segs, scores, gt)
 
 
 def run_timed(fn, tick=0.5):
@@ -387,6 +457,48 @@ def _on(event, fn, inputs, outputs):
         return event(fn, inputs, outputs)
 
 
+def make_theme(gr):
+    """Quiet neutrals with one evidence-marker accent (ochre), IBM Plex Sans; light and dark variants."""
+    try:
+        font = [gr.themes.GoogleFont("IBM Plex Sans"), "ui-sans-serif", "system-ui", "sans-serif"]
+        theme = gr.themes.Base(primary_hue="amber", neutral_hue="slate", radius_size="sm", font=font)
+    except Exception:  # noqa: BLE001
+        return None
+    values = dict(
+        body_background_fill="#f5f6f8", body_background_fill_dark="#14171b",
+        body_text_color="#1d232b", body_text_color_dark="#e4e8ee",
+        body_text_color_subdued="#5b6573", body_text_color_subdued_dark="#9aa4b1",
+        background_fill_primary="#ffffff", background_fill_primary_dark="#1b1f25",
+        background_fill_secondary="#f5f6f8", background_fill_secondary_dark="#14171b",
+        block_background_fill="#ffffff", block_background_fill_dark="#1b1f25",
+        block_border_color="#e1e4e8", block_border_color_dark="#2a3038", block_border_width="1px",
+        block_shadow="none", block_shadow_dark="none",
+        block_label_background_fill="transparent", block_label_background_fill_dark="transparent",
+        block_label_text_color="#5b6573", block_label_text_color_dark="#9aa4b1",
+        block_label_border_width="0px", block_title_text_color="#5b6573", block_title_text_color_dark="#9aa4b1",
+        border_color_primary="#e1e4e8", border_color_primary_dark="#2a3038",
+        input_background_fill="#ffffff", input_background_fill_dark="#14171b",
+        input_border_color="#cfd4da", input_border_color_dark="#343b45",
+        input_border_color_focus="#9a6416", input_border_color_focus_dark="#e0a43a",
+        color_accent="#9a6416", color_accent_soft="#f6ead6", color_accent_soft_dark="#3a2e1c",
+        button_primary_background_fill="#9a6416", button_primary_background_fill_dark="#c98a2b",
+        button_primary_background_fill_hover="#83540f", button_primary_background_fill_hover_dark="#d99c3e",
+        button_primary_text_color="#ffffff", button_primary_text_color_dark="#16191d",
+        button_primary_border_color="#9a6416", button_primary_border_color_dark="#c98a2b",
+        checkbox_label_background_fill="#ffffff", checkbox_label_background_fill_dark="#1b1f25",
+        checkbox_label_border_color="#cfd4da", checkbox_label_border_color_dark="#343b45",
+    )
+    try:
+        return theme.set(**values)
+    except Exception:  # noqa: BLE001   (a key this Gradio version lacks: set them one by one)
+        for k, v in values.items():
+            try:
+                theme = theme.set(**{k: v})
+            except Exception:  # noqa: BLE001
+                pass
+        return theme
+
+
 def build_app(searcher, examples, gt_lookup=None, max_minutes=15, min_score=MIN_SCORE):
     """examples: [{"label", "path", "queries"}]; gt_lookup: {gt_key(path, query): (start, end)}."""
     import gradio as gr
@@ -400,44 +512,47 @@ def build_app(searcher, examples, gt_lookup=None, max_minutes=15, min_score=MIN_
         return str(v) if v else None
 
     def processing(el):
-        return f"**Processing…** {el:.1f} s"
+        return _status(f"Processing… {el:.1f} s", busy=True)
+
+    # outputs that a new video resets: plot, info, results, pick, player, clips
+    cleared = (None, _status(""), EMPTY_RESULTS, gr.update(choices=[], value=None), None, [])
 
     def pick_example(label):
         e = by_label.get(label)
         return e["path"] if e else gr.update()
 
     def on_video(video):
+        keep = (gr.update(),) * 6
         path = _path(video)
         if not path:
-            yield None, "Pick an example or upload a video to begin.", gr.update()
+            yield (None, _status("Choose an example or upload a video to begin."), gr.update()) + cleared
             return
         cap = cv2.VideoCapture(path)
         fps, n = cap.get(cv2.CAP_PROP_FPS) or 0, cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
         cap.release()
         if fps <= 0 or n <= 0:
-            yield None, "**Could not read that video.** Try an .mp4 file.", gr.update()
+            yield (None, _status("<b>Could not read that video.</b> Try an .mp4 file."), gr.update()) + cleared
             return
         if n / fps > 60 * max_minutes:
-            yield (None, f"**That video is {n / fps / 60:.0f} minutes long.** Please use one under "
-                   f"{max_minutes} minutes.", gr.update())
+            yield (None, _status(f"<b>That video is {n / fps / 60:.0f} minutes long.</b> "
+                                 f"Use one under {max_minutes} minutes."), gr.update()) + cleared
             return
+        yield (gr.update(), processing(0.0), gr.update()) + cleared
         for ev in run_timed(lambda: searcher.index(path)):
             if ev[0] == "tick":
-                yield gr.update(), processing(ev[1]), gr.update()
+                yield (gr.update(), processing(ev[1]), gr.update()) + keep
             else:
                 idx, el = ev[1], ev[2]
-                yield (idx, f"**Ready:** {Path(path).name} &middot; {idx['duration']:.0f} s of video &middot; "
-                            f"processed in {el:.1f} s. Type what you are looking for.", gr.update(value=""))
+                yield (idx, _status(f"<b>Ready.</b> {Path(path).name}, {fmt_time(idx['duration'])} long, "
+                                    f"processed in {el:.1f} s."), gr.update(value="")) + keep
 
     def do_search(idx, video, query):
         path = _path(video)
-        blank = (None, "", "<div class='vi-empty'>Results will appear here.</div>",
-                 gr.update(choices=[], value=None), None, [])
         if not path:
-            yield (None, "Pick an example or upload a video first.") + blank[2:]
+            yield (None, _status("Choose an example or upload a video first.")) + cleared[2:]
             return
         if not query or not str(query).strip():
-            yield (None, "Type what you are looking for.") + blank[2:]
+            yield (None, _status("Describe the moment you are looking for.")) + cleared[2:]
             return
         q = str(query).strip()
 
@@ -447,7 +562,7 @@ def build_app(searcher, examples, gt_lookup=None, max_minutes=15, min_score=MIN_
                 i = searcher.index(path)
             return searcher.search(i, q, min_score=min_score)
 
-        keep = tuple(gr.update() for _ in range(6))
+        keep = (gr.update(),) * 6
         for ev in run_timed(work):
             if ev[0] == "tick":
                 yield keep[:1] + (processing(ev[1]),) + keep[2:]
@@ -457,28 +572,22 @@ def build_app(searcher, examples, gt_lookup=None, max_minutes=15, min_score=MIN_
             fig = plot_search(res["s"], res["a"], res["f"], res["segments"], res["scores"], q, gt,
                               transparent=True)
             n = len(res["segments"])
-            msg = f"Found {n} moment{'s' if n != 1 else ''} in {el:.1f} s."
-            if res["n_hidden"]:
-                msg += f" {res['n_hidden']} weaker candidate{'s' if res['n_hidden'] != 1 else ''} hidden."
+            msg = f"<b>{n} moment{'s' if n != 1 else ''}</b> found in {el:.1f} s."
             if gt is not None:
-                msg += f" Ground truth (green): {gt[0]:.1f} – {gt[1]:.1f} s."
-            names = [f"#{i + 1}  {x0:.1f}–{x1:.1f} s" for i, (x0, x1) in enumerate(res["segments"])]
+                msg += f" Ground truth: {fmt_time(gt[0])} – {fmt_time(gt[1])} (green outline)."
+            names = [f"#{i + 1}" for i in range(n)]
             clips = res["clips"]
-            yield (fig, msg, result_cards(res["segments"], res["scores"], gt),
+            yield (fig, _status(msg), result_table(res["segments"], res["scores"], gt, res["n_hidden"]),
                    gr.update(choices=names, value=names[0] if names else None),
                    clips[0] if clips else None, clips)
 
     def play_moment(choice, clips):
         if not choice or not clips:
             return gr.update()
-        i = int(choice.split()[0].lstrip("#")) - 1
+        i = int(str(choice).split()[0].lstrip("#")) - 1
         return clips[i] if 0 <= i < len(clips) else gr.update()
 
-    theme = None
-    try:
-        theme = gr.themes.Soft(primary_hue="indigo", secondary_hue="sky", neutral_hue="slate")
-    except Exception:  # noqa: BLE001
-        pass
+    theme = make_theme(gr)
     try:
         app_ctx = gr.Blocks(title="AI Video Investigator", theme=theme, css=CSS)
         launch_kw = {}
@@ -487,46 +596,57 @@ def build_app(searcher, examples, gt_lookup=None, max_minutes=15, min_score=MIN_
         launch_kw = {"theme": theme, "css": CSS}
 
     with app_ctx as app:
-        gr.Markdown("# AI Video Investigator\nDescribe a moment in plain words and find where it happens in a video.",
-                    elem_id="vi-header")
+        gr.HTML(HEADER)
         idx_state, clips_state = gr.State(None), gr.State([])
         with gr.Row():
             with gr.Column(scale=5):
-                choice = gr.Dropdown(choices=list(by_label), value=None, label="Pick an example video")
-                video = _make(gr.Video, {"label": "…or upload your own (up to %d min)" % max_minutes},
+                gr.HTML(_heading(1, "Video", "an example or your own"))
+                choice = gr.Dropdown(choices=list(by_label), value=None,
+                                     label="Example from the Charades-STA test set")
+                video = _make(gr.Video, {"label": f"Or upload a video (up to {max_minutes} min)"},
                               {"height": 300})
-                status = gr.Markdown("Pick an example or upload a video to begin.")
+                status = gr.HTML(_status("Choose an example or upload a video to begin."))
             with gr.Column(scale=6):
-                query = _make(gr.Textbox, {"label": "What are you looking for?"},
-                              {"placeholder": "e.g. a person opens the door", "lines": 1})
+                gr.HTML(_heading(2, "Describe the moment"))
                 with gr.Row():
-                    search_btn = _make(gr.Button, {"value": "Search"}, {"variant": "primary"})
-                info = gr.Markdown()
-                cards = gr.HTML("<div class='vi-empty'>Results will appear here.</div>")
+                    query = _make(gr.Textbox, {"label": "Query"},
+                                  {"show_label": False, "placeholder": "e.g. a person opens the door",
+                                   "lines": 1, "scale": 5, "container": False})
+                    search_btn = _make(gr.Button, {"value": "Find moments"},
+                                       {"variant": "primary", "scale": 1, "min_width": 140})
+                info = gr.HTML(_status(""))
+                results = gr.HTML(EMPTY_RESULTS)
         with gr.Row():
-            with gr.Column(scale=6):
-                plot = gr.Plot(label="Evidence over time")
             with gr.Column(scale=5):
-                moment = gr.Radio(choices=[], value=None, label="Play moment")
-                player = _make(gr.Video, {"label": "Selected moment"}, {"interactive": False, "autoplay": True,
-                                                                         "height": 300})
+                gr.HTML(_heading(3, "Review", "pick a moment to play it"))
+                pick = _make(gr.Radio, {"choices": [], "value": None, "label": "Moment"},
+                             {"show_label": False, "elem_id": "vi-pick", "container": False})
+                player = _make(gr.Video, {"label": "Selected moment"},
+                               {"interactive": False, "autoplay": True, "height": 300, "show_label": False})
+            with gr.Column(scale=6):
+                gr.HTML(_heading("", "Evidence over time"))
+                plot = _make(gr.Plot, {"label": "Evidence over time"}, {"show_label": False})
+                gr.HTML("<div class='vi-caption'>Shaded: returned moments, numbered by rank. "
+                        "Green outline: ground truth, shown for Charades examples when the query matches "
+                        "an annotated sentence.</div>")
         with gr.Accordion("How it works", open=False):
             gr.Markdown(
                 f"Each video is indexed once: **SigLIP** embeds one frame per second (what is visible) and "
                 f"**X-CLIP** embeds {cfg['clip_sec']:.0f}-second clips (what is happening). For a query, both give a "
-                f"score over time; they are standardised and mixed as *f(t) = α·frame + (1 − α)·activity* "
-                f"(α = {cfg['alpha_top1']} for the top moment, {cfg['alpha_ranks_2_5']} for ranks 2–5), the values "
-                f"chosen on the validation set in the report. The top moment comes from thresholding f(t); "
-                f"the alternatives come from multi-scale sliding windows.\n\n"
-                f"A moment's **score** is how far the fused evidence inside it sits above the video's average "
-                f"(0 = average). Moments scoring below {min_score:+.1f} are not shown.")
+                f"score over time; they are standardised and mixed as *f(t) = α·frame + (1 − α)·activity*, "
+                f"with α = {cfg['alpha_top1']} for the top moment and {cfg['alpha_ranks_2_5']} for the alternatives, "
+                f"values chosen on the validation set. The top moment comes from thresholding f(t); the "
+                f"alternatives come from multi-scale sliding windows.\n\n"
+                f"A moment's **evidence score** is how far the fused curve inside it sits above the video's "
+                f"average (0 = average). Moments scoring below {min_score:+.1f} are not shown.")
 
-        search_outputs = [plot, info, cards, moment, player, clips_state]
+        video_outputs = [idx_state, status, query, plot, info, results, pick, player, clips_state]
+        search_outputs = [plot, info, results, pick, player, clips_state]
         choice.change(pick_example, [choice], [video])
-        _on(video.change, on_video, [video], [idx_state, status, query])
+        _on(video.change, on_video, [video], video_outputs)
         _on(search_btn.click, do_search, [idx_state, video, query], search_outputs)
         _on(query.submit, do_search, [idx_state, video, query], search_outputs)
-        moment.change(play_moment, [moment, clips_state], [player])
+        pick.change(play_moment, [pick, clips_state], [player])
     app._vi_launch_kw = launch_kw
     return app
 
