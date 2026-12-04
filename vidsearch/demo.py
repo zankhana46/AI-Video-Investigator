@@ -7,14 +7,10 @@ then every typed query is answered in milliseconds with exactly the system from 
     fused f(t) = alpha * z(s) + (1 - alpha) * z(a); top-1 from threshold proposals,
     ranks 2-5 from sliding windows (the hybrid), using the settings saved in step4_summary.json.
 
-While indexing, the same embeddings are also scored against a fixed vocabulary of everyday and
-surveillance actions (CANDIDATE_QUERIES), and the best-matching ones become the video's suggestions.
-
 The search logic (predict_segments) is plain numpy and is the same code path the benchmark used.
 torch / transformers / gradio are imported lazily.
 """
 import json
-import re
 import shutil
 import subprocess
 import time
@@ -107,15 +103,14 @@ def predict_segments(s, a, cfg, duration, k=fu.K):
     return segs, scores, f_top
 
 
-def cut_clips(video_path, segments, out_dir, pad=0.0, first_rank=1):
-    """One browser-playable mp4 per segment (H.264, no audio). Returns the paths.
-    first_rank: the rank of segments[0], used only in the file names."""
+def cut_clips(video_path, segments, out_dir, pad=0.0):
+    """One browser-playable mp4 per segment (H.264, no audio). Returns the paths."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     ffmpeg = shutil.which("ffmpeg")
     paths = []
     for i, (s0, s1) in enumerate(segments):
-        out = out_dir / f"moment_{first_rank + i}_{s0:.0f}-{s1:.0f}s_{int(time.time() * 1000) % 100000}.mp4"
+        out = out_dir / f"moment_{i + 1}_{s0:.0f}-{s1:.0f}s_{int(time.time() * 1000) % 100000}.mp4"
         start, dur = max(0.0, s0 - pad), max(0.5, s1 - s0 + 2 * pad)
         if ffmpeg:
             subprocess.run([ffmpeg, "-y", "-loglevel", "error", "-ss", f"{start:.2f}", "-i", str(video_path),
@@ -159,96 +154,6 @@ def plot_search(s, a, f, segs, scores, query, gt=None, transparent=False):
             txt.set_color(grey)
     fig.tight_layout()
     return fig
-
-
-# --------------------------------------------------------------------------- suggestions
-# Candidate actions scored against every indexed video. Household actions match Charades-style footage;
-# outdoor and surveillance actions cover uploads such as UCF-Crime. Edit freely: the list is encoded once.
-CANDIDATE_QUERIES = [
-    # entering, leaving, moving
-    "a person walks into the room", "a person leaves the room", "a person walks through a doorway",
-    "a person runs", "a person runs away", "a person walks across the room", "a person stands up",
-    "a person sits down on a chair", "a person sits on the sofa", "a person lies down on the bed",
-    "a person gets up from the bed", "a person climbs the stairs", "a person falls to the ground",
-    "a person bends down to pick something up", "a person jumps",
-    # doors, windows, light
-    "a person opens a door", "a person closes a door", "a person opens a window", "a person closes a window",
-    "a person turns on the light", "a person turns off the light", "a person opens a cabinet",
-    "a person opens the refrigerator", "a person closes the refrigerator",
-    # objects
-    "a person holds a phone", "a person talks on the phone", "a person plays with a phone",
-    "a person uses a laptop", "a person types on a keyboard", "a person reads a book", "a person holds a box",
-    "a person puts something on a table", "a person picks up a bag", "a person carries a bag",
-    "a person throws something", "a person holds a cup", "a person holds a broom", "a person sweeps the floor",
-    "a person folds clothes", "a person puts on a jacket", "a person takes off shoes", "a person puts on shoes",
-    "a person holds a pillow", "a person holds a blanket", "a person looks in a mirror",
-    "a person holds a towel", "a person washes their hands", "a person opens a bag",
-    "a person looks out of the window", "a person watches television",
-    # eating, drinking, faces
-    "a person drinks from a cup", "a person drinks from a glass", "a person eats food",
-    "a person eats a sandwich", "a person cooks at the stove", "a person washes dishes",
-    "a person pours a drink", "a person laughs", "a person smiles", "a person sneezes",
-    # people together
-    "two people talk to each other", "two people shake hands", "two people hug", "two people fighting",
-    "a person pushes someone", "a person hits someone", "a group of people standing together",
-    "people run away", "a crowd of people walking",
-    # outdoor, vehicles, surveillance
-    "a car drives past", "a car parks", "a car crashes into another car", "a person gets into a car",
-    "a person gets out of a car", "a person opens a car door", "a person rides a bicycle",
-    "a person walks down the street", "a person is hit by a car", "a person breaks a window",
-    "a person points a gun at someone", "a person steals something", "a person hides something in their clothes",
-    "a person climbs over a fence", "a person sets a fire", "smoke rises", "an explosion",
-    "a person walks into a store", "a person stands at a counter", "a person waits at a door",
-    "a dog runs", "a person walks a dog",
-]
-_STOP = {"a", "an", "the", "person", "people", "someone", "something", "to", "of", "on", "into", "in", "at",
-         "from", "their", "with", "each", "other", "up", "down", "is", "by", "over", "out", "through", "two"}
-
-
-def _words(q):
-    return {w for w in re.findall(r"[a-z]+", q.lower()) if w not in _STOP}
-
-
-def _near_duplicate(q, picked, thr=0.6):
-    """Content-word overlap, so suggestions are not five phrasings of one action."""
-    a = _words(q)
-    for p in picked:
-        b = _words(p)
-        if a and b and len(a & b) / len(a | b) >= thr:
-            return True
-    return False
-
-
-def rank_candidates(S, A, alpha, bias=None, top_sec=3):
-    """Score candidate queries on one video.
-    S: (n_sec, C) SigLIP frame-text cosines; A: (n_sec, C) X-CLIP activity curves.
-    Each model's matrix is standardised over the whole video x vocabulary, mixed with the Step 4 alpha,
-    and every candidate gets the mean of its top `top_sec` seconds (it happens somewhere, clearly).
-    bias: optional (C,) typical score on reference videos, subtracted so that phrases which score high
-    on every video do not dominate. Returns (C,) scores."""
-    n = min(len(S), len(A))
-    S, A = np.asarray(S[:n], np.float64), np.asarray(A[:n], np.float64)
-
-    def z(M):
-        return (M - M.mean()) / (M.std() + 1e-8)
-
-    F = alpha * z(S) + (1 - alpha) * z(A)
-    k = max(1, min(top_sec, n))
-    peak = np.sort(F, axis=0)[-k:].mean(0)
-    return peak - bias if bias is not None else peak
-
-
-def pick_suggestions(queries, scores, k=6, exclude=()):
-    """Best-scoring queries, skipping near-duplicates of ones already chosen (or listed in exclude)."""
-    picked = []
-    for j in np.argsort(-np.asarray(scores)):
-        q = queries[j]
-        if _near_duplicate(q, list(exclude) + picked):
-            continue
-        picked.append(q)
-        if len(picked) >= k:
-            break
-    return picked
 
 
 # --------------------------------------------------------------------------- models
@@ -304,72 +209,15 @@ class FrameEncoder:
         return e / np.maximum(np.linalg.norm(e, axis=1, keepdims=True), 1e-8)
 
 
-def _unit(e):
-    e = np.asarray(e, np.float32)
-    return e / np.maximum(np.linalg.norm(e, axis=-1, keepdims=True), 1e-8)
-
-
 class VideoSearch:
     """Index videos once with both models, then answer queries with the Step 4 configuration."""
 
-    def __init__(self, cfg, frame_encoder, xclip_scorer, clip_dir="/tmp/demo_clips",
-                 candidates=None, n_suggestions=6):
+    def __init__(self, cfg, frame_encoder, xclip_scorer, clip_dir="/tmp/demo_clips"):
         self.cfg, self.fe, self.xs, self.clip_dir = cfg, frame_encoder, xclip_scorer, Path(clip_dir)
-        self.candidates = list(candidates or CANDIDATE_QUERIES)
-        self.n_suggestions = n_suggestions
-        self._vocab = None          # candidate text embeddings, encoded once on first use
-        self._bias = None           # per-candidate typical score, from calibrate_suggestions()
 
-    # ---- text embeddings
-    def _encode_text_both(self, texts, batch=32):
-        ts, ta = [], []
-        for i in range(0, len(texts), batch):
-            chunk = list(texts[i:i + batch])
-            ts.append(self.fe.encode_text(chunk))
-            t = self.xs.encode_text(chunk)
-            ta.append(t.cpu().numpy() if hasattr(t, "cpu") else np.asarray(t))
-        return _unit(np.concatenate(ts)), _unit(np.concatenate(ta))
-
-    def vocab(self):
-        if self._vocab is None:
-            ts, ta = self._encode_text_both(self.candidates)
-            self._vocab = {"siglip": ts, "xclip": ta, "pos": {q: i for i, q in enumerate(self.candidates)}}
-        return self._vocab
-
-    # ---- suggestions
-    def candidate_matrices(self, idx):
-        """(S, A): every candidate's frame and activity curve on this video, shape (n_sec, C)."""
-        v = self.vocab()
-        S = idx["siglip"] @ v["siglip"].T
-        clip_scores = idx["xclip"] @ v["xclip"].T
-        A = np.stack([xf.clip_to_curve(clip_scores[:, j], idx["starts"], self.cfg["clip_sec"], idx["n_sec"])
-                      for j in range(clip_scores.shape[1])], axis=1)
-        return S, A
-
-    def candidate_scores(self, idx, debias=True):
-        S, A = self.candidate_matrices(idx)
-        return rank_candidates(S, A, self.cfg["alpha_top1"], self._bias if debias else None)
-
-    def calibrate_suggestions(self, reference_indexes):
-        """Learn each candidate's typical score on some reference videos (e.g. the Charades videos indexed
-        for the consistency check). Suggestions then favour actions that stand out in *this* video,
-        rather than phrases that score high everywhere. Affects only suggestions, never search results."""
-        refs = [r for r in reference_indexes if r is not None]
-        if not refs:
-            return None
-        self._bias = np.mean([self.candidate_scores(r, debias=False) for r in refs], axis=0)
-        cache = self.__dict__.get("_cache", {})
-        for r in list(cache.values()) + refs:           # refresh suggestions of videos already indexed
-            r["suggestions"] = self.suggest(r)
-        return self._bias
-
-    def suggest(self, idx, k=None, exclude=()):
-        return pick_suggestions(self.candidates, self.candidate_scores(idx), k or self.n_suggestions, exclude)
-
-    # ---- indexing and search
     def index(self, path, progress=None):
-        """Embed a video with both models, and detect suggested queries from the same embeddings.
-        Cached per file, so re-picking a video is instant. progress: optional callable(fraction, description)."""
+        """Embed a video with both models. Cached per file, so re-picking a video is instant.
+        progress: optional callable(fraction, description)."""
         p = Path(path)
         key = (str(p.resolve()), p.stat().st_size, p.stat().st_mtime) if p.exists() else str(path)
         cache = self.__dict__.setdefault("_cache", {})
@@ -387,55 +235,32 @@ class VideoSearch:
         emb, _ = self.xs.score_video(v["frames"], v["idx"], [])
         emb = emb / np.maximum(np.linalg.norm(emb, axis=1, keepdims=True), 1e-8)
         t2 = time.time()
-        idx = {"path": str(path), "duration": float(duration), "n_sec": int(v["n_sec"]),
-               "siglip": siglip, "xclip": emb, "starts": v["starts"],
-               "timing": {"frame_s": round(t1 - t0, 2), "activity_s": round(t2 - t1, 2),
-                          "total_s": round(t2 - t0, 2),
-                          "s_per_video_minute": round((t2 - t0) / max(duration / 60, 1e-9), 2)}}
-        say(0.9, "Detecting what happens in the video")
-        try:
-            idx["suggestions"] = self.suggest(idx)
-        except Exception as e:  # noqa: BLE001  (suggestions are a convenience; never block indexing)
-            print("suggestions failed:", repr(e))
-            idx["suggestions"] = list(GENERIC)
-        idx["timing"]["suggest_s"] = round(time.time() - t2, 2)
         say(1.0, "Ready")
+        idx = {"path": str(path), "duration": float(duration), "n_sec": int(v["n_sec"]),
+                "siglip": siglip, "xclip": emb, "starts": v["starts"],
+                "timing": {"frame_s": round(t1 - t0, 2), "activity_s": round(t2 - t1, 2),
+                           "total_s": round(t2 - t0, 2),
+                           "s_per_video_minute": round((t2 - t0) / max(duration / 60, 1e-9), 2)}}
         if len(cache) >= 12:
             cache.pop(next(iter(cache)))
         cache[key] = idx
         return idx
 
     def curves(self, idx, query):
-        v = self._vocab
-        j = v["pos"].get(query) if v else None
-        if j is not None:                             # a suggestion: reuse its text embeddings
-            ts, ta = v["siglip"][j], v["xclip"][j]
-        else:
-            ts = self.fe.encode_text([query])[0]
-            ta = self.xs.encode_text([query]).cpu().numpy()[0]
-            ta = ta / max(np.linalg.norm(ta), 1e-8)
-        s = idx["siglip"] @ ts
+        s = idx["siglip"] @ self.fe.encode_text([query])[0]
+        ta = self.xs.encode_text([query]).cpu().numpy()[0]
+        ta = ta / max(np.linalg.norm(ta), 1e-8)
         a = xf.clip_to_curve(idx["xclip"] @ ta, idx["starts"], self.cfg["clip_sec"], idx["n_sec"])
         return s.astype(np.float64), a
 
     def search(self, idx, query, k=fu.K, clips=True):
-        """clips: True cuts all k clips, "first" only the #1 clip (the rest via clip_for), False none."""
         t0 = time.time()
         s, a = self.curves(idx, query)
         segs, scores, f = predict_segments(s, a, self.cfg, idx["duration"], k)
         ms = 1000 * (time.time() - t0)
-        if clips == "first":
-            paths = cut_clips(idx["path"], segs[:1], self.clip_dir) + [None] * max(0, len(segs) - 1)
-        elif clips:
-            paths = cut_clips(idx["path"], segs, self.clip_dir)
-        else:
-            paths = [None] * len(segs)
+        paths = cut_clips(idx["path"], segs, self.clip_dir) if clips else [None] * len(segs)
         return {"segments": segs, "scores": scores, "clips": paths, "s": s, "a": a, "f": f,
                 "query_ms": round(ms, 1)}
-
-    def clip_for(self, video_path, segment, rank):
-        """Cut one moment's clip on demand (rank is 1-based)."""
-        return cut_clips(video_path, [segment], self.clip_dir, first_rank=rank)[0]
 
 
 # --------------------------------------------------------------------------- demo videos
@@ -455,8 +280,7 @@ GENERIC = ["a person walks into the room", "a person runs away", "two people fig
 
 
 def find_extra_videos(root, exclude_dir=None, limit=8, max_minutes=10):
-    """Short .mp4 videos attached besides Charades (e.g. UCF-Crime). Their suggestions are detected
-    from the video at indexing time; the name-based list here is only a fallback."""
+    """Short .mp4 videos attached besides Charades (e.g. UCF-Crime), with suggested queries."""
     out = []
     exclude = str(exclude_dir) if exclude_dir else None
     for p in sorted(Path(root).rglob("*.mp4")):
@@ -468,9 +292,8 @@ def find_extra_videos(root, exclude_dir=None, limit=8, max_minutes=10):
         if fps <= 0 or n <= 0 or n / fps > 60 * max_minutes:
             continue
         name = p.stem.lower()
-        sugg = next((v for k, v in SUGGESTIONS.items() if k in name or k in str(p.parent).lower()), [])
-        out.append({"label": f"{p.stem}  ({n / fps / 60:.1f} min)", "path": str(p), "queries": sugg,
-                    "annotated": False})
+        sugg = next((v for k, v in SUGGESTIONS.items() if k in name or k in str(p.parent).lower()), GENERIC)
+        out.append({"label": f"{p.stem}  ({n / fps / 60:.1f} min)", "path": str(p), "queries": sugg})
         if len(out) >= limit:
             break
     return out
@@ -511,18 +334,6 @@ def result_cards(segs, scores, gt=None):
     return "".join(out)
 
 
-def video_suggestions(idx, example=None, k=6):
-    """Suggestions shown for a video, and the radio's label.
-    Charades examples: annotated sentences first (they have ground truth), then detected actions.
-    Everything else: detected actions only."""
-    detected = list(idx.get("suggestions") or GENERIC)
-    if example and example.get("annotated", True) and example.get("queries"):
-        annotated = list(dict.fromkeys(example["queries"]))[:3]
-        rest = [q for q in detected if not _near_duplicate(q, annotated)]
-        return (annotated + rest)[:k], "Suggestions: annotated sentences first, then actions detected in the video"
-    return detected[:k], "Detected in this video (click to search)"
-
-
 def _make(cls, required, optional):
     """Create a component with optional styling arguments, dropping them on older/newer Gradio."""
     try:
@@ -532,12 +343,13 @@ def _make(cls, required, optional):
 
 
 def build_app(searcher, examples, gt_lookup=None, max_minutes=15):
-    """examples: [{"label", "path", "queries", "annotated"?}]; gt_lookup: {gt_key(path, query): (start, end)}."""
+    """examples: [{"label", "path", "queries"}]; gt_lookup: {gt_key(path, query): (start, end)}."""
     import gradio as gr
     gt_lookup = gt_lookup or {}
     by_label = {e["label"]: e for e in examples}
     by_name = {Path(e["path"]).name: e for e in examples}
     cfg = searcher.cfg
+    K = fu.K
 
     def _path(v):
         if isinstance(v, dict):
@@ -562,10 +374,11 @@ def build_app(searcher, examples, gt_lookup=None, max_minutes=15):
                     gr.update(choices=[], value=None), gr.update())
         idx = searcher.index(path, progress=lambda f, d: progress(f, desc=d))
         tm = idx["timing"]
-        sugg, label = video_suggestions(idx, by_name.get(Path(path).name))
+        ex = by_name.get(Path(path).name)
+        sugg = (ex["queries"] if ex else GENERIC)[:6]
         msg = (f"**Ready:** {Path(path).name} &middot; {idx['duration']:.0f} s of video &middot; "
                f"indexed in {tm['total_s']} s. Type a query or click a suggestion.")
-        return idx, msg, gr.update(choices=sugg, value=None, label=label), gr.update(value="")
+        return idx, msg, gr.update(choices=sugg, value=None), gr.update(value="")
 
     def use_suggestion(evt: gr.SelectData):
         return evt.value
@@ -573,7 +386,7 @@ def build_app(searcher, examples, gt_lookup=None, max_minutes=15):
     def do_search(idx, video, query, progress=gr.Progress()):
         path = _path(video)
         blank = (None, "", "<div class='vi-empty'>Results will appear here.</div>",
-                 gr.update(choices=[], value=None), None, {})
+                 gr.update(choices=[], value=None), None, [])
         if not path:
             return (None, "Pick an example or upload a video first.") + blank[2:]
         if not query or not str(query).strip():
@@ -581,30 +394,23 @@ def build_app(searcher, examples, gt_lookup=None, max_minutes=15):
         if idx is None or Path(idx["path"]).name != Path(path).name:
             idx = searcher.index(path, progress=lambda f, d: progress(f, desc=d))
         q = str(query).strip()
-        res = searcher.search(idx, q, clips="first")          # other clips are cut when you pick them
+        res = searcher.search(idx, q)
         gt = gt_lookup.get(gt_key(path, q))
         fig = plot_search(res["s"], res["a"], res["f"], res["segments"], res["scores"], q, gt, transparent=True)
         msg = f"Found {len(res['segments'])} moments in {res['query_ms']:.0f} ms."
         if gt is not None:
             msg += f" Ground truth (green): {gt[0]:.1f} – {gt[1]:.1f} s."
         names = [f"#{i + 1}  {x0:.1f}–{x1:.1f} s" for i, (x0, x1) in enumerate(res["segments"])]
-        state = {"path": idx["path"], "segments": res["segments"], "clips": res["clips"]}
+        clips = res["clips"]
         return (fig, msg, result_cards(res["segments"], res["scores"], gt),
                 gr.update(choices=names, value=names[0] if names else None),
-                res["clips"][0] if res["clips"] else None, state)
+                clips[0] if clips else None, clips)
 
-    def play_moment(choice, state):
-        if not choice or not state:
-            return gr.update(), state
+    def play_moment(choice, clips):
+        if not choice or not clips:
+            return gr.update()
         i = int(choice.split()[0].lstrip("#")) - 1
-        if isinstance(state, list):                       # older state format: a list of paths
-            return (state[i] if 0 <= i < len(state) else gr.update()), state
-        clips, segs = list(state.get("clips", [])), state.get("segments", [])
-        if not 0 <= i < len(segs):
-            return gr.update(), state
-        if clips[i] is None:
-            clips[i] = searcher.clip_for(state["path"], segs[i], i + 1)
-        return clips[i], {**state, "clips": clips}
+        return clips[i] if 0 <= i < len(clips) else gr.update()
 
     theme = None
     try:
@@ -621,7 +427,7 @@ def build_app(searcher, examples, gt_lookup=None, max_minutes=15):
     with app_ctx as app:
         gr.Markdown("# AI Video Investigator\nDescribe a moment in plain words and find where it happens in a video.",
                     elem_id="vi-header")
-        idx_state, clips_state = gr.State(None), gr.State({})
+        idx_state, clips_state = gr.State(None), gr.State([])
         with gr.Row():
             with gr.Column(scale=5):
                 choice = gr.Dropdown(choices=list(by_label), value=None, label="Pick an example video")
@@ -650,10 +456,7 @@ def build_app(searcher, examples, gt_lookup=None, max_minutes=15):
                 f"score over time; they are standardised and mixed as *f(t) = α·frame + (1 − α)·activity* "
                 f"(α = {cfg['alpha_top1']} for the top moment, {cfg['alpha_ranks_2_5']} for ranks 2–5), the values "
                 f"chosen on the validation set in the report. The top moment comes from thresholding f(t); "
-                f"the alternatives come from multi-scale sliding windows.\n\n"
-                f"**Suggestions** come from the same embeddings: while indexing, {len(searcher.candidates)} common "
-                f"actions are scored against the video, and the ones that stand out most are offered. They are "
-                f"guesses, not detections you can rely on.")
+                f"the alternatives come from multi-scale sliding windows.")
 
         search_outputs = [plot, info, cards, moment, player, clips_state]
         choice.change(pick_example, [choice], [video])
@@ -662,7 +465,7 @@ def build_app(searcher, examples, gt_lookup=None, max_minutes=15):
             do_search, [idx_state, video, query], search_outputs)
         search_btn.click(do_search, [idx_state, video, query], search_outputs)
         query.submit(do_search, [idx_state, video, query], search_outputs)
-        moment.change(play_moment, [moment, clips_state], [player, clips_state])
+        moment.change(play_moment, [moment, clips_state], [player])
     app._vi_launch_kw = launch_kw
     return app
 
