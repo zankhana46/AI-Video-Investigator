@@ -8,11 +8,13 @@ then every typed query is answered in milliseconds with exactly the system from 
     ranks 2-5 from sliding windows (the hybrid), using the settings saved in step4_summary.json.
 
 The search logic (predict_segments) is plain numpy and is the same code path the benchmark used.
+The app only shows moments whose score is at least MIN_SCORE (above the video's average evidence).
 torch / transformers / gradio are imported lazily.
 """
 import json
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -30,6 +32,7 @@ DEFAULT_CONFIG = {
     "activity_model": "microsoft/xclip-base-patch16-zero-shot", "activity_variant": "plain",
     "frame_model": "google/siglip-base-patch16-224", "clip_sec": 4.0,
 }
+MIN_SCORE = 0.0      # the app hides moments scoring below this (0 = the video's average evidence)
 
 
 def load_final_config(summary_path=None, frame_model=None):
@@ -101,6 +104,12 @@ def predict_segments(s, a, cfg, duration, k=fu.K):
     z = cv.zscore(f_top)
     scores = [round(cv.seg_mean(z, x0, x1), 2) for x0, x1 in segs]
     return segs, scores, f_top
+
+
+def filter_by_score(segs, scores, min_score=MIN_SCORE):
+    """Keep only moments scoring at least min_score, in their original rank order."""
+    kept = [(sg, sc) for sg, sc in zip(segs, scores) if sc >= min_score]
+    return [sg for sg, _ in kept], [sc for _, sc in kept]
 
 
 def cut_clips(video_path, segments, out_dir, pad=0.0):
@@ -253,14 +262,18 @@ class VideoSearch:
         a = xf.clip_to_curve(idx["xclip"] @ ta, idx["starts"], self.cfg["clip_sec"], idx["n_sec"])
         return s.astype(np.float64), a
 
-    def search(self, idx, query, k=fu.K, clips=True):
+    def search(self, idx, query, k=fu.K, clips=True, min_score=None):
+        """min_score: drop moments scoring below it before cutting clips (None keeps all, as in the benchmark)."""
         t0 = time.time()
         s, a = self.curves(idx, query)
         segs, scores, f = predict_segments(s, a, self.cfg, idx["duration"], k)
+        n_all = len(segs)
+        if min_score is not None:
+            segs, scores = filter_by_score(segs, scores, min_score)
         ms = 1000 * (time.time() - t0)
         paths = cut_clips(idx["path"], segs, self.clip_dir) if clips else [None] * len(segs)
         return {"segments": segs, "scores": scores, "clips": paths, "s": s, "a": a, "f": f,
-                "query_ms": round(ms, 1)}
+                "query_ms": round(ms, 1), "n_hidden": n_all - len(segs)}
 
 
 # --------------------------------------------------------------------------- demo videos
@@ -280,7 +293,7 @@ GENERIC = ["a person walks into the room", "a person runs away", "two people fig
 
 
 def find_extra_videos(root, exclude_dir=None, limit=8, max_minutes=10):
-    """Short .mp4 videos attached besides Charades (e.g. UCF-Crime), with suggested queries."""
+    """Short .mp4 videos attached besides Charades (e.g. UCF-Crime), with example queries."""
     out = []
     exclude = str(exclude_dir) if exclude_dir else None
     for p in sorted(Path(root).rglob("*.mp4")):
@@ -321,7 +334,8 @@ def gt_key(path, query):
 def result_cards(segs, scores, gt=None):
     """HTML cards for the top moments (theme-aware colours)."""
     if not segs:
-        return "<div class='vi-empty'>No moments found.</div>"
+        return ("<div class='vi-empty'>No moment stands out for this query: every candidate scored below "
+                "the video's average. Try describing it differently.</div>")
     out = []
     for i, ((x0, x1), sc) in enumerate(zip(segs, scores)):
         iou = ""
@@ -334,6 +348,29 @@ def result_cards(segs, scores, gt=None):
     return "".join(out)
 
 
+def run_timed(fn, tick=0.5):
+    """Run fn() in a background thread. Yields ("tick", elapsed_s) while it runs,
+    then ("done", result, elapsed_s). Exceptions from fn are re-raised."""
+    box = {}
+
+    def work():
+        try:
+            box["out"] = fn()
+        except Exception as e:  # noqa: BLE001
+            box["err"] = e
+    th = threading.Thread(target=work, daemon=True)
+    t0 = time.time()
+    th.start()
+    while True:
+        th.join(tick)
+        if not th.is_alive():
+            break
+        yield ("tick", time.time() - t0)
+    if "err" in box:
+        raise box["err"]
+    yield ("done", box["out"], time.time() - t0)
+
+
 def _make(cls, required, optional):
     """Create a component with optional styling arguments, dropping them on older/newer Gradio."""
     try:
@@ -342,69 +379,94 @@ def _make(cls, required, optional):
         return cls(**required)
 
 
-def build_app(searcher, examples, gt_lookup=None, max_minutes=15):
+def _on(event, fn, inputs, outputs):
+    """Attach a handler with Gradio's own progress timer hidden (the app shows its own)."""
+    try:
+        return event(fn, inputs, outputs, show_progress="hidden")
+    except (TypeError, ValueError):
+        return event(fn, inputs, outputs)
+
+
+def build_app(searcher, examples, gt_lookup=None, max_minutes=15, min_score=MIN_SCORE):
     """examples: [{"label", "path", "queries"}]; gt_lookup: {gt_key(path, query): (start, end)}."""
     import gradio as gr
     gt_lookup = gt_lookup or {}
     by_label = {e["label"]: e for e in examples}
-    by_name = {Path(e["path"]).name: e for e in examples}
     cfg = searcher.cfg
-    K = fu.K
 
     def _path(v):
         if isinstance(v, dict):
             v = v.get("video") or v.get("path") or v.get("name")
         return str(v) if v else None
 
+    def processing(el):
+        return f"**Processing…** {el:.1f} s"
+
     def pick_example(label):
         e = by_label.get(label)
         return e["path"] if e else gr.update()
 
-    def on_video(video, progress=gr.Progress()):
+    def on_video(video):
         path = _path(video)
         if not path:
-            return None, "Pick an example or upload a video to begin.", gr.update(choices=[], value=None), gr.update()
+            yield None, "Pick an example or upload a video to begin.", gr.update()
+            return
         cap = cv2.VideoCapture(path)
         fps, n = cap.get(cv2.CAP_PROP_FPS) or 0, cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
         cap.release()
         if fps <= 0 or n <= 0:
-            return None, "**Could not read that video.** Try an .mp4 file.", gr.update(choices=[], value=None), gr.update()
+            yield None, "**Could not read that video.** Try an .mp4 file.", gr.update()
+            return
         if n / fps > 60 * max_minutes:
-            return (None, f"**That video is {n / fps / 60:.0f} minutes long.** Please use one under {max_minutes} minutes.",
-                    gr.update(choices=[], value=None), gr.update())
-        idx = searcher.index(path, progress=lambda f, d: progress(f, desc=d))
-        tm = idx["timing"]
-        ex = by_name.get(Path(path).name)
-        sugg = (ex["queries"] if ex else GENERIC)[:6]
-        msg = (f"**Ready:** {Path(path).name} &middot; {idx['duration']:.0f} s of video &middot; "
-               f"indexed in {tm['total_s']} s. Type a query or click a suggestion.")
-        return idx, msg, gr.update(choices=sugg, value=None), gr.update(value="")
+            yield (None, f"**That video is {n / fps / 60:.0f} minutes long.** Please use one under "
+                   f"{max_minutes} minutes.", gr.update())
+            return
+        for ev in run_timed(lambda: searcher.index(path)):
+            if ev[0] == "tick":
+                yield gr.update(), processing(ev[1]), gr.update()
+            else:
+                idx, el = ev[1], ev[2]
+                yield (idx, f"**Ready:** {Path(path).name} &middot; {idx['duration']:.0f} s of video &middot; "
+                            f"processed in {el:.1f} s. Type what you are looking for.", gr.update(value=""))
 
-    def use_suggestion(evt: gr.SelectData):
-        return evt.value
-
-    def do_search(idx, video, query, progress=gr.Progress()):
+    def do_search(idx, video, query):
         path = _path(video)
         blank = (None, "", "<div class='vi-empty'>Results will appear here.</div>",
                  gr.update(choices=[], value=None), None, [])
         if not path:
-            return (None, "Pick an example or upload a video first.") + blank[2:]
+            yield (None, "Pick an example or upload a video first.") + blank[2:]
+            return
         if not query or not str(query).strip():
-            return (None, "Type what you are looking for, or click a suggestion.") + blank[2:]
-        if idx is None or Path(idx["path"]).name != Path(path).name:
-            idx = searcher.index(path, progress=lambda f, d: progress(f, desc=d))
+            yield (None, "Type what you are looking for.") + blank[2:]
+            return
         q = str(query).strip()
-        res = searcher.search(idx, q)
-        gt = gt_lookup.get(gt_key(path, q))
-        fig = plot_search(res["s"], res["a"], res["f"], res["segments"], res["scores"], q, gt, transparent=True)
-        msg = f"Found {len(res['segments'])} moments in {res['query_ms']:.0f} ms."
-        if gt is not None:
-            msg += f" Ground truth (green): {gt[0]:.1f} – {gt[1]:.1f} s."
-        names = [f"#{i + 1}  {x0:.1f}–{x1:.1f} s" for i, (x0, x1) in enumerate(res["segments"])]
-        clips = res["clips"]
-        return (fig, msg, result_cards(res["segments"], res["scores"], gt),
-                gr.update(choices=names, value=names[0] if names else None),
-                clips[0] if clips else None, clips)
+
+        def work():
+            i = idx
+            if i is None or Path(i["path"]).name != Path(path).name:
+                i = searcher.index(path)
+            return searcher.search(i, q, min_score=min_score)
+
+        keep = tuple(gr.update() for _ in range(6))
+        for ev in run_timed(work):
+            if ev[0] == "tick":
+                yield keep[:1] + (processing(ev[1]),) + keep[2:]
+                continue
+            res, el = ev[1], ev[2]
+            gt = gt_lookup.get(gt_key(path, q))
+            fig = plot_search(res["s"], res["a"], res["f"], res["segments"], res["scores"], q, gt,
+                              transparent=True)
+            n = len(res["segments"])
+            msg = f"Found {n} moment{'s' if n != 1 else ''} in {el:.1f} s."
+            if res["n_hidden"]:
+                msg += f" {res['n_hidden']} weaker candidate{'s' if res['n_hidden'] != 1 else ''} hidden."
+            if gt is not None:
+                msg += f" Ground truth (green): {gt[0]:.1f} – {gt[1]:.1f} s."
+            names = [f"#{i + 1}  {x0:.1f}–{x1:.1f} s" for i, (x0, x1) in enumerate(res["segments"])]
+            clips = res["clips"]
+            yield (fig, msg, result_cards(res["segments"], res["scores"], gt),
+                   gr.update(choices=names, value=names[0] if names else None),
+                   clips[0] if clips else None, clips)
 
     def play_moment(choice, clips):
         if not choice or not clips:
@@ -439,7 +501,6 @@ def build_app(searcher, examples, gt_lookup=None, max_minutes=15):
                               {"placeholder": "e.g. a person opens the door", "lines": 1})
                 with gr.Row():
                     search_btn = _make(gr.Button, {"value": "Search"}, {"variant": "primary"})
-                suggestions = gr.Radio(choices=[], value=None, label="Suggestions (click to search)")
                 info = gr.Markdown()
                 cards = gr.HTML("<div class='vi-empty'>Results will appear here.</div>")
         with gr.Row():
@@ -456,15 +517,15 @@ def build_app(searcher, examples, gt_lookup=None, max_minutes=15):
                 f"score over time; they are standardised and mixed as *f(t) = α·frame + (1 − α)·activity* "
                 f"(α = {cfg['alpha_top1']} for the top moment, {cfg['alpha_ranks_2_5']} for ranks 2–5), the values "
                 f"chosen on the validation set in the report. The top moment comes from thresholding f(t); "
-                f"the alternatives come from multi-scale sliding windows.")
+                f"the alternatives come from multi-scale sliding windows.\n\n"
+                f"A moment's **score** is how far the fused evidence inside it sits above the video's average "
+                f"(0 = average). Moments scoring below {min_score:+.1f} are not shown.")
 
         search_outputs = [plot, info, cards, moment, player, clips_state]
         choice.change(pick_example, [choice], [video])
-        video.change(on_video, [video], [idx_state, status, suggestions, query])
-        suggestions.select(use_suggestion, None, [query]).then(
-            do_search, [idx_state, video, query], search_outputs)
-        search_btn.click(do_search, [idx_state, video, query], search_outputs)
-        query.submit(do_search, [idx_state, video, query], search_outputs)
+        _on(video.change, on_video, [video], [idx_state, status, query])
+        _on(search_btn.click, do_search, [idx_state, video, query], search_outputs)
+        _on(query.submit, do_search, [idx_state, video, query], search_outputs)
         moment.change(play_moment, [moment, clips_state], [player])
     app._vi_launch_kw = launch_kw
     return app
