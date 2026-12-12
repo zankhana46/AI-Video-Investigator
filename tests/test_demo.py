@@ -92,7 +92,7 @@ def _fake_gradio():
     handlers = {}
 
     class Dep:
-        def then(self, fn, inputs=None, outputs=None):
+        def then(self, fn, inputs=None, outputs=None, **kw):
             handlers[fn.__name__ + "_then"] = fn
             return Dep()
 
@@ -100,18 +100,29 @@ def _fake_gradio():
         def __init__(self, *a, **k): self.kw = k
         def __enter__(self): return self
         def __exit__(self, *a): return False
-        def _on(self, fn, inputs=None, outputs=None):
+        def _on(self, fn, inputs=None, outputs=None, **kw):
             handlers[fn.__name__] = fn
             return Dep()
         click = submit = change = select = _on
     for name in ("Blocks", "Row", "Column", "Markdown", "State", "Video", "Dropdown", "Button", "Textbox",
                  "Plot", "Dataframe", "Radio", "HTML", "Accordion"):
         setattr(g, name, C)
+    g.__version__ = "6.0.0"
     g.update = lambda **k: k
     g.Progress = lambda *a, **k: (lambda f, desc=None: None)
     g.SelectData = object
-    g.themes = types.SimpleNamespace(Soft=lambda **k: "soft-theme")
+    font = types.SimpleNamespace(set=lambda **k: font)
+    g.themes = types.SimpleNamespace(Base=lambda **k: font, GoogleFont=lambda n: n, Soft=lambda **k: font)
     return g, handlers
+
+
+def test_run_timed_keeps_context():
+    import contextvars
+    var = contextvars.ContextVar("request", default=None)
+    var.set("visitor-1")
+    events = list(demo.run_timed(lambda: var.get(), tick=0.01))
+    assert events[-1][0] == "done" and events[-1][1] == "visitor-1"
+    print("PASS run_timed passes the request context to its worker thread")
 
 
 def test_app_wiring():
@@ -121,43 +132,61 @@ def test_app_wiring():
     class FakeSearch:
         cfg = demo.load_final_config(None)
 
-        def index(self, path, progress=None):
-            progress and progress(0.5, "half")
-            return {"path": path, "duration": 20.0, "timing": {"total_s": 1.0}}
+        def __init__(self):
+            self.fail = False
 
-        def search(self, idx, q):
-            s = np.sin(np.arange(20)); a = np.cos(np.arange(20))
-            return {"segments": [(2.0, 6.0), (10.0, 14.0)], "scores": [1.2, 0.4], "clips": ["c1.mp4", "c2.mp4"],
-                    "s": s, "a": a, "f": cv.fuse(s, a, 0.5), "query_ms": 9.5}
+        def index(self, path, progress=None):
+            if self.fail:
+                raise RuntimeError("You have exceeded your free GPU quota")
+            return {"path": path, "duration": 6.0, "timing": {"total_s": 1.0}}
+
+        def search(self, idx, q, k=5, clips=True, min_score=None):
+            s = np.sin(np.arange(6)); a = np.cos(np.arange(6))
+            return {"segments": [(1.0, 3.0), (3.0, 5.0)], "scores": [1.2, 0.4], "clips": ["c1.mp4", "c2.mp4"],
+                    "s": s, "a": a, "f": cv.fuse(s, a, 0.5), "query_ms": 9.5, "n_hidden": 1}
 
     with tempfile.TemporaryDirectory() as d:
         vid = Path(d) / "AAAAA.mp4"
         if not _video(vid):
             print("SKIP app wiring (no mp4 encoder)")
             return
-        ex = [{"label": "example", "path": str(vid), "queries": ["a person opens the door", "person sits"]}]
-        app = demo.build_app(FakeSearch(), ex, {demo.gt_key(vid, "a person opens the door"): (2.0, 5.0)})
+        fs = FakeSearch()
+        ex = [{"label": "example", "path": str(vid), "queries": ["a person opens the door"]}]
+        app = demo.build_app(fs, ex, {demo.gt_key(vid, "a person opens the door"): (1.0, 3.0)},
+                             notice="free GPU note", config_note="settings note")
         assert h["pick_example"]("example") == str(vid)
         # Gradio copies files into its cache: same file name, different folder
         cached = Path(d) / "cache"; cached.mkdir(); shutil.copy(vid, cached / "AAAAA.mp4")
-        idx, msg, sugg, q = h["on_video"](str(cached / "AAAAA.mp4"))
-        assert "Ready" in msg and sugg["choices"][0] == "a person opens the door" and q["value"] == ""
-        assert h["use_suggestion"](types.SimpleNamespace(value="person sits")) == "person sits"
-        fig, info, cards, moment, player, clips = h["do_search"](idx, str(cached / "AAAAA.mp4"), "a person opens the door")
-        assert "Ground truth" in info and "IoU with ground truth" in cards and "vi-card top" in cards
-        assert moment["value"].startswith("#1") and player == "c1.mp4" and clips == ["c1.mp4", "c2.mp4"]
-        assert h["play_moment"](moment["choices"][1], clips) == "c2.mp4"
-        assert "first" in h["do_search"](None, None, "x")[1]
-        assert "Type what" in h["do_search"](idx, str(vid), " ")[1]
-        assert "Pick an example" in h["on_video"](None)[1]
-        assert "do_search_then" in h
-        assert hasattr(app, "_vi_launch_kw")
+        steps = list(h["on_video"](str(cached / "AAAAA.mp4")))
+        first, last = steps[0], steps[-1]
+        assert len(last) == 9                                  # idx, status, query + 6 result outputs
+        assert first[3] is None and first[7] is None and first[8] == []   # old results cleared at once
+        assert last[0]["path"].endswith("AAAAA.mp4") and "Ready" in last[1] and last[2] == {"value": ""}
+        idx = last[0]
+        fig, info, results, pick, player, clips = list(h["do_search"](idx, str(cached / "AAAAA.mp4"),
+                                                                    "a person opens the door"))[-1]
+        assert "Ground truth" in info and "IoU" in results and "1 weaker candidate" in results
+        assert pick["value"] == "#1" and player == "c1.mp4" and clips == ["c1.mp4", "c2.mp4"]
+        assert h["play_moment"]("#2", clips) == "c2.mp4"
+        assert "first" in list(h["do_search"](None, None, "x"))[-1][1]
+        assert "Describe the moment" in list(h["do_search"](idx, str(vid), " "))[-1][1]
+        assert "Choose an example" in list(h["on_video"](None))[-1][1]
+        fs.fail = True                                         # e.g. out of free GPU time
+        last = list(h["on_video"](str(cached / "AAAAA.mp4")))[-1]
+        assert last[0] is None and "Could not process" in last[1] and "GPU quota" in last[1]
+        last = list(h["do_search"](None, str(vid), "a person opens the door"))[-1]
+        assert "Could not search" in last[1] and "GPU quota" in last[1]
+        assert hasattr(app, "_vi_launch_kw") and "theme" in app._vi_launch_kw   # Gradio 6: theme at launch
+        g2, h2 = _fake_gradio(); sys.modules["gradio"] = g2   # no examples: upload-only app still builds
+        demo.build_app(FakeSearch(), [], {})
+        assert "on_video" in h2
     del sys.modules["gradio"]
-    print("PASS app wiring (stand-in gradio): auto-index, suggestions, search, moment player")
+    print("PASS app wiring (stand-in gradio): new layout, clears results, error messages, Gradio 6 theme")
 
 
 if __name__ == "__main__":
     test_config()
     test_search_matches_benchmark_path()
     test_clips_and_discovery()
+    test_run_timed_keeps_context()
     test_app_wiring()

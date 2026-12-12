@@ -11,6 +11,7 @@ The search logic (predict_segments) is plain numpy and is the same code path the
 The app only shows moments whose score is at least MIN_SCORE (above the video's average evidence).
 torch / transformers / gradio are imported lazily.
 """
+import contextvars
 import json
 import shutil
 import subprocess
@@ -193,28 +194,42 @@ class FrameEncoder:
     """SigLIP image/text embeddings, L2-normalised, as numpy arrays."""
 
     def __init__(self, model_name="google/siglip-base-patch16-224", device=None, fp16=True,
-                 text_padding="max_length"):
+                 text_padding="max_length", model=None, processor=None):
         import torch
-        from transformers import AutoModel, AutoProcessor
         self.torch = torch
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-        self.model = AutoModel.from_pretrained(model_name).eval().to(self.device)
+        if model is None or processor is None:
+            from transformers import AutoModel, AutoProcessor
+            model = model or AutoModel.from_pretrained(model_name)
+            processor = processor or AutoProcessor.from_pretrained(model_name)
+        self.model = model.eval().to(self.device)
         if fp16 and self.device.startswith("cuda"):
             self.model = self.model.half()
-        self.proc = AutoProcessor.from_pretrained(model_name)
+        self.proc = processor
         self.dtype = next(self.model.parameters()).dtype
         self.model_name = model_name
         self.text_padding = text_padding        # "max_length" (SigLIP's training setup) or "longest"
 
-    def encode_frames(self, frames_bgr, batch=64):
+    def preprocess(self, frames_bgr, batch=64):
+        """SigLIP's own image preprocessing (CPU): BGR frames -> float32 pixel values (N, 3, H, W)."""
+        out = []
+        for i in range(0, len(frames_bgr), batch):
+            rgb = [f[:, :, ::-1].copy() for f in frames_bgr[i:i + batch]]
+            out.append(self.proc(images=rgb, return_tensors="pt")["pixel_values"].float().numpy())
+        return np.concatenate(out) if out else np.zeros((0, 3, 224, 224), np.float32)
+
+    def encode_pixels(self, pixel_values, batch=64):
+        """Preprocessed pixel values -> L2-normalised image embeddings (N, D) float32."""
         torch, out = self.torch, []
         with torch.no_grad():
-            for i in range(0, len(frames_bgr), batch):
-                rgb = [f[:, :, ::-1].copy() for f in frames_bgr[i:i + batch]]
-                px = self.proc(images=rgb, return_tensors="pt")["pixel_values"].to(self.device, self.dtype)
+            for i in range(0, len(pixel_values), batch):
+                px = torch.from_numpy(np.ascontiguousarray(pixel_values[i:i + batch])).to(self.device, self.dtype)
                 out.append(_tensor(self.model.get_image_features(pixel_values=px), "image_embeds").float())
         e = torch.cat(out).cpu().numpy()
         return e / np.maximum(np.linalg.norm(e, axis=1, keepdims=True), 1e-8)
+
+    def encode_frames(self, frames_bgr, batch=64):
+        return self.encode_pixels(self.preprocess(frames_bgr, batch), batch)
 
     def encode_text(self, texts):
         torch = self.torch
@@ -428,7 +443,8 @@ def run_timed(fn, tick=0.5):
             box["out"] = fn()
         except Exception as e:  # noqa: BLE001
             box["err"] = e
-    th = threading.Thread(target=work, daemon=True)
+    ctx = contextvars.copy_context()             # Gradio's request context (ZeroGPU uses it per visitor)
+    th = threading.Thread(target=lambda: ctx.run(work), daemon=True)
     t0 = time.time()
     th.start()
     while True:
@@ -499,8 +515,11 @@ def make_theme(gr):
         return theme
 
 
-def build_app(searcher, examples, gt_lookup=None, max_minutes=15, min_score=MIN_SCORE):
-    """examples: [{"label", "path", "queries"}]; gt_lookup: {gt_key(path, query): (start, end)}."""
+def build_app(searcher, examples, gt_lookup=None, max_minutes=15, min_score=MIN_SCORE, notice=None,
+              config_note=None, example_label="Example from the Charades-STA test set"):
+    """examples: [{"label", "path", "queries"}]; gt_lookup: {gt_key(path, query): (start, end)}.
+    notice: extra line under the title; config_note: where the settings came from (shown in "How it works");
+    the example list is hidden when there are no examples."""
     import gradio as gr
     gt_lookup = gt_lookup or {}
     by_label = {e["label"]: e for e in examples}
@@ -538,13 +557,16 @@ def build_app(searcher, examples, gt_lookup=None, max_minutes=15, min_score=MIN_
                                  f"Use one under {max_minutes} minutes."), gr.update()) + cleared
             return
         yield (gr.update(), processing(0.0), gr.update()) + cleared
-        for ev in run_timed(lambda: searcher.index(path)):
-            if ev[0] == "tick":
-                yield (gr.update(), processing(ev[1]), gr.update()) + keep
-            else:
-                idx, el = ev[1], ev[2]
-                yield (idx, _status(f"<b>Ready.</b> {Path(path).name}, {fmt_time(idx['duration'])} long, "
-                                    f"processed in {el:.1f} s."), gr.update(value="")) + keep
+        try:
+            for ev in run_timed(lambda: searcher.index(path)):
+                if ev[0] == "tick":
+                    yield (gr.update(), processing(ev[1]), gr.update()) + keep
+                else:
+                    idx, el = ev[1], ev[2]
+                    yield (idx, _status(f"<b>Ready.</b> {Path(path).name}, {fmt_time(idx['duration'])} long, "
+                                        f"processed in {el:.1f} s."), gr.update(value="")) + keep
+        except Exception as e:  # noqa: BLE001
+            yield (None, _status(f"<b>Could not process this video.</b> {e}"), gr.update()) + keep
 
     def do_search(idx, video, query):
         path = _path(video)
@@ -563,7 +585,15 @@ def build_app(searcher, examples, gt_lookup=None, max_minutes=15, min_score=MIN_
             return searcher.search(i, q, min_score=min_score)
 
         keep = (gr.update(),) * 6
-        for ev in run_timed(work):
+        events = run_timed(work)
+        while True:
+            try:
+                ev = next(events)
+            except StopIteration:
+                return
+            except Exception as e:  # noqa: BLE001
+                yield keep[:1] + (_status(f"<b>Could not search this video.</b> {e}"),) + keep[2:]
+                return
             if ev[0] == "tick":
                 yield keep[:1] + (processing(ev[1]),) + keep[2:]
                 continue
@@ -589,22 +619,28 @@ def build_app(searcher, examples, gt_lookup=None, max_minutes=15, min_score=MIN_
 
     theme = make_theme(gr)
     try:
-        app_ctx = gr.Blocks(title="AI Video Investigator", theme=theme, css=CSS)
-        launch_kw = {}
-    except TypeError:                               # newer Gradio: theme and css go to launch()
-        app_ctx = gr.Blocks(title="AI Video Investigator")
-        launch_kw = {"theme": theme, "css": CSS}
+        major = int(str(gr.__version__).split(".")[0])
+    except Exception:  # noqa: BLE001
+        major = 0
+    app_ctx = None
+    if major < 6:                                   # Gradio 4-5: theme and css belong to Blocks
+        try:
+            app_ctx, launch_kw = gr.Blocks(title="AI Video Investigator", theme=theme, css=CSS), {}
+        except TypeError:
+            app_ctx = None
+    if app_ctx is None:                             # Gradio 6+: theme and css go to launch()
+        app_ctx, launch_kw = gr.Blocks(title="AI Video Investigator"), {"theme": theme, "css": CSS}
 
     with app_ctx as app:
-        gr.HTML(HEADER)
+        gr.HTML(HEADER if not notice else HEADER.rsplit("</div>", 1)[0] + f"<p>{notice}</p></div>")
         idx_state, clips_state = gr.State(None), gr.State([])
         with gr.Row():
             with gr.Column(scale=5):
                 gr.HTML(_heading(1, "Video", "an example or your own"))
-                choice = gr.Dropdown(choices=list(by_label), value=None,
-                                     label="Example from the Charades-STA test set")
-                video = _make(gr.Video, {"label": f"Or upload a video (up to {max_minutes} min)"},
-                              {"height": 300})
+                choice = _make(gr.Dropdown, {"choices": list(by_label), "value": None, "label": example_label},
+                               {"visible": bool(by_label)})
+                up = "Or upload a video" if by_label else "Upload a video"
+                video = _make(gr.Video, {"label": f"{up} (up to {max_minutes} min)"}, {"height": 300})
                 status = gr.HTML(_status("Choose an example or upload a video to begin."))
             with gr.Column(scale=6):
                 gr.HTML(_heading(2, "Describe the moment"))
@@ -638,7 +674,8 @@ def build_app(searcher, examples, gt_lookup=None, max_minutes=15, min_score=MIN_
                 f"values chosen on the validation set. The top moment comes from thresholding f(t); the "
                 f"alternatives come from multi-scale sliding windows.\n\n"
                 f"A moment's **evidence score** is how far the fused curve inside it sits above the video's "
-                f"average (0 = average). Moments scoring below {min_score:+.1f} are not shown.")
+                f"average (0 = average). Moments scoring below {min_score:+.1f} are not shown."
+                + (f"\n\n{config_note}" if config_note else ""))
 
         video_outputs = [idx_state, status, query, plot, info, results, pick, player, clips_state]
         search_outputs = [plot, info, results, pick, player, clips_state]
@@ -652,9 +689,14 @@ def build_app(searcher, examples, gt_lookup=None, max_minutes=15, min_score=MIN_
 
 
 def launch_app(app, **kw):
-    """Launch, passing theme/css here when this Gradio version wants them at launch time."""
-    extra = getattr(app, "_vi_launch_kw", {})
-    try:
-        return app.launch(**extra, **kw)
-    except TypeError:
-        return app.launch(**kw)
+    """Launch, passing theme/css here when this Gradio version wants them at launch time,
+    and dropping keyword arguments an older Gradio does not know."""
+    opts = {**getattr(app, "_vi_launch_kw", {}), **kw}
+    while True:
+        try:
+            return app.launch(**opts)
+        except TypeError as e:
+            bad = next((k for k in opts if f"'{k}'" in str(e)), None)
+            if bad is None:
+                raise
+            opts.pop(bad)
