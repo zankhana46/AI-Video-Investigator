@@ -1,0 +1,100 @@
+[
+  {
+    "query": "person they throw their clothes on to a nearby desk",
+    "ground_truth": [
+      6.9,
+      13.1
+    ],
+    "query_ms": 749.1,
+    "moments": [
+      {
+        "rank": 1,
+        "start": 4.0,
+        "end": 15.0,
+        "evidence": 0.75,
+        "iou": 0.564
+      },
+      {
+        "rank": 2,
+        "start": 3.0,
+        "end": 9.0,
+        "evidence": 0.88,
+        "iou": 0.208
+      },
+      {
+        "rank": 3,
+        "start": 11.0,
+        "end": 17.0,
+        "evidence": 0.19,
+        "iou": 0.208
+      },
+      {
+        "rank": 4,
+        "start": 18.0,
+        "end": 21.1,
+        "evidence": -0.38,
+        "iou": 0.0
+      },
+      {
+        "rank": 5,
+        "start": 14.0,
+        "end": 18.0,
+        "evidence": -0.66,
+        "iou": 0.0
+      }
+    ],
+    "plot": "evidence.png",
+    "clips": [],
+    "video": "/Users/mithundineshkumar/Documents/Development/CV/Project/AI-Video-Investigator/demo/F7TG5.mp4",
+    "index_s": 31.3
+  },
+  {
+    "query": "person turn a light on",
+    "ground_truth": [
+      24.3,
+      30.4
+    ],
+    "query_ms": 755.0,
+    "moments": [
+      {
+        "rank": 1,
+        "start": 22.0,
+        "end": 31.0,
+        "evidence": 1.0,
+        "iou": 0.678
+      },
+      {
+        "rank": 2,
+        "start": 0.0,
+        "end": 6.0,
+        "evidence": 0.08,
+        "iou": 0.0
+      },
+      {
+        "rank": 3,
+        "start": 23.0,
+        "end": 27.0,
+        "evidence": 0.97,
+        "iou": 0.365
+      },
+      {
+        "rank": 4,
+        "start": 13.0,
+        "end": 17.0,
+        "evidence": -0.33,
+        "iou": 0.0
+      },
+      {
+        "rank": 5,
+        "start": 18.0,
+        "end": 22.0,
+        "evidence": -0.22,
+        "iou": 0.0
+      }
+    ],
+    "plot": "evidence.png",
+    "clips": [],
+    "video": "/Users/mithundineshkumar/Documents/Development/CV/Project/AI-Video-Investigator/demo/3MSZA.mp4",
+    "index_s": 46.2
+  }
+]

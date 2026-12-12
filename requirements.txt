@@ -4,4 +4,7 @@ tqdm
 matplotlib
 remotezip
 torch
+torchvision
 transformers
+sentencepiece
+protobuf

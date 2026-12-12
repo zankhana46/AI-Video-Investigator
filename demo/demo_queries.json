@@ -1,0 +1,7 @@
+{
+  "about": "Examples run by `python demo.py`. Videos are Charades-STA test clips; ground truth is read from demo/test.jsonl when present. Add your own: {\"video\": \"my_clip.mp4\", \"queries\": [\"a person opens the door\"]}",
+  "examples": [
+    {"video": "F7TG5.mp4", "queries": ["person they throw their clothes on to a nearby desk"]},
+    {"video": "3MSZA.mp4", "queries": ["person turn a light on"]}
+  ]
+}
